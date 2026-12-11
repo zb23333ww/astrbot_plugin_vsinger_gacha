@@ -96,3 +96,7 @@ python tools/prepare_cards.py --dest <AstrBot>/data/plugin_data/astrbot_plugin_v
 
 完整环境要求、素材目录布局、视频/平台差异见 [docs/ADAPTATION.md](docs/ADAPTATION.md)。
 素材检查：`python3 tools/ensure_assets.py <插件 data 目录>`
+
+## 添加新卡池
+
+见 [`docs/ADD-POOL.md`](docs/ADD-POOL.md)：从 act_id 到卡片、缩略图、奖励素材的完整流程。

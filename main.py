@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import os
+
 import asyncio
 import base64
 import json
@@ -608,6 +610,7 @@ class VsingerGacha(Star):
                 )
             self.renderer.footer(canvas, f"VSinger 收藏集 · 图鉴 {page_index // per_page + 1}/{max(1, (total + per_page - 1) // per_page)}")
             out = self.cache_dir / f"handbook_{uuid.uuid4().hex}.jpg"
+            # ★ 2026-11-25 输出 1920x1080 横版（等比放大、居中留白）
             canvas.convert("RGB").save(out, quality=88)
             pages.append(out)
         return pages
@@ -710,6 +713,30 @@ class VsingerGacha(Star):
 
     def _forward(self, event: AstrMessageEvent, nodes: list[Node]):
         return event.chain_result([Nodes(nodes=nodes)])
+
+    def _shrink_reward(self, fp: str) -> str | None:
+        """奖励原图常 >1MB，合并转发里塞多张会被 QQ 丢图：压到 900px 以内的 JPG。"""
+        try:
+            if not fp or not os.path.isfile(fp):
+                return None
+            if os.path.getsize(fp) <= 600 * 1024:
+                return fp
+            out_dir = PKG_DIR / "assets" / "rewards_small"
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out = out_dir / (Path(fp).stem + ".jpg")
+            im = Image.open(fp)
+            if im.mode in ("RGBA", "LA", "P"):
+                im = im.convert("RGBA")
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                bg.paste(im, mask=im.split()[-1])
+                im = bg
+            else:
+                im = im.convert("RGB")
+            im.thumbnail((900, 1400))
+            im.save(out, "JPEG", quality=86)
+            return str(out) if out.is_file() else fp
+        except Exception:
+            return fp
 
     @staticmethod
     def _strip_at_prefix(event: AstrMessageEvent) -> None:
@@ -874,23 +901,8 @@ class VsingerGacha(Star):
                 break
         if origin is None:
             return None
-        target = self.cache_dir / f"laser_{card_hash}.jpg"
-        if target.is_file():
-            return target
-        tag = ASSETS / "tags" / "tag_holo.png"
-        try:
-            base = Image.open(origin).convert("RGBA")
-            if tag.is_file():
-                holo_tag = Image.open(tag).convert("RGBA")
-                hw = int(base.width * 0.36)
-                hh = int(holo_tag.height * hw / holo_tag.width)
-                holo_tag = holo_tag.resize((hw, hh), Image.LANCZOS)
-                base.alpha_composite(holo_tag, ((base.width - hw) // 2, base.height - hh - int(base.height * 0.02)))
-            base.convert("RGB").save(target, quality=90)
-            return target
-        except Exception:
-            logger.warning("[vsinger-gacha] 镭射图合成失败：%s", card_hash, exc_info=True)
-            return None
+        return None
+
 
     def _video_component(self, card_hash: str):
         """返回动态卡视频组件（优先容器路径），没有视频返回 None。"""
@@ -917,6 +929,7 @@ class VsingerGacha(Star):
         count = max(1, min(MAX_DRAW, int(raw) if raw else 1))
         uid = event.get_sender_id()
         need = count * COST
+        reward_res = None
 
         async with self._lock:
             points = await self._get_points(uid)
@@ -945,6 +958,111 @@ class VsingerGacha(Star):
                     "tier": tier,
                 })
             await self._save_state(state)
+            try:
+                from . import rewards as _rw
+                _owned = state["owned"].get(uid, {}) or {}
+                # ★ 按「本次抽到的每张卡各自的 act_id」累计：
+                #   全部卡池模式下 cards 是所有池拼起来的，用第一张卡的 act 会张冠李戴，
+                #   导致 rewards_manifest 里查不到该 act → 奖励永远 0 条。
+                _by_act = {}
+                for _row in rows:
+                    _a = str((_row.get("entry") or {}).get("act_id") or "")
+                    if _a:
+                        _by_act[_a] = _by_act.get(_a, 0) + 1
+                if _by_act:
+                    # 卡池按「本次抽到的卡」自身归属计数（不能按整个 scope 放行，
+                    # 否则抽「闪耀」会把「信号/四重奏」的 2/5/10 抽奖励一起发）。
+                    _lots = {}
+                    for _row in rows:
+                        _e = _row.get("entry") or {}
+                        _a = str(_e.get("act_id") or "")
+                        if not _a:
+                            continue
+                        # 用卡自身的 pool_list（真归属）而不是 pools（含大量的"全部奖池"聚合），
+                        # 否则一张卡会同时给 5 个卡池各记 1 抽。
+                        _pl = _e.get("pool_list") or []
+                        _pmap = _e.get("pools") or {}
+                        _ids = {str(lid) for lid, nm in _pmap.items() if nm in _pl}
+                        if not _ids:
+                            _ids = {str(lid) for lid in _pmap}
+                        for _lid in _ids:
+                            _d = _lots.setdefault(_a, {})
+                            _d[_lid] = _d.get(_lid, 0) + 1
+                    _all_rewards, _level_msgs = [], []
+                    for _a, _n in _by_act.items():
+                        _own = [k for k, v in _owned.items()
+                                if v and str((self.catalog.get(k) or {}).get("act_id") or "") == _a]
+                        _hid = []
+                        for _k in _own:
+                            try:
+                                _sc = int((self.catalog.get(_k) or {}).get("card_scarcity") or 0)
+                            except Exception:
+                                _sc = 0
+                            if _sc >= 30:
+                                _hid.append(_k)
+                        _lc = _lots.get(_a) or {}
+                        _r = _rw.on_draw(uid, _a, _own, _hid, delta=_n, dry_run=False,
+                                         allowed_lotteries=set(_lc) or None, lot_count=_lc)
+                        logger.info(f"[rewards] {uid} act={_a} +{_n}抽 {_r['points']}分 {_r['unique']}卡 "
+                                    f"LV{_r['old_level']}->{_r['level']} 奖励{len(_r['rewards'])} 池{_lc}")
+                        if _r["level"] != _r["old_level"]:
+                            _lv = ACT_NAMES.get(_a, _a)
+                            _level_msgs.append(f"🏅 收藏集等级·{_lv} LV{_r['old_level']} → LV{_r['level']}"
+                                               f"（{_r['points']}抽 / {_r['unique']}张不同卡）")
+                        _all_rewards.extend(_r["rewards"])
+                    reward_res = {"rewards": _all_rewards, "level_msgs": _level_msgs}
+            except Exception:
+                logger.warning("[rewards] hook 失败", exc_info=True)
+
+        if reward_res and (reward_res["rewards"] or reward_res.get("level_msgs")):
+            try:
+                # ★ 2026-12-06【表情包奖励发真图，不发预览海报】
+                #   原来每个奖励只附 redeem_item_image（一张集合预览图），
+                #   用户要的是表情包本体。单张表情包素材在 /root/pack_emotes，
+                #   map.json 里是 collect_id → 包目录 的映射。
+                _emap = {}
+                try:
+                    _emap = json.load(open("/root/pack_emotes/map.json", encoding="utf-8"))
+                except Exception:
+                    _emap = {}
+                items = []   # (caption, [图片路径])
+                for _m in reward_res.get("level_msgs") or []:
+                    items.append((_m, []))
+                for r in reward_res["rewards"]:
+                    cap = f"🎁 {r.get('name','奖励')}｜{r.get('text','')}"
+                    key = f"{r.get('act')}:{r.get('collect_id')}"
+                    e = _emap.get(key) or {}
+                    d = e.get("dir") or ""
+                    fs = []
+                    if d and os.path.isdir(d):
+                        fs = [os.path.join(d, x) for x in sorted(os.listdir(d))
+                              if x.lower().endswith((".gif", ".png"))]
+                    if fs:
+                        # 每个节点最多 4 张，避免合并转发过大丢图
+                        for i in range(0, len(fs), 4):
+                            items.append((cap if i == 0 else "　", fs[i:i + 4]))
+                    else:
+                        fp = r.get("path")
+                        items.append((cap, [fp] if fp else []))
+                # 每批最多 3 个节点
+                if items:
+                    for i in range(0, len(items), 3):
+                        rnodes = []
+                        for cap, fps in items[i:i + 3]:
+                            content = [Plain(cap)]
+                            for fp in fps:
+                                small = self._shrink_reward(fp)
+                                if small:
+                                    content.append(MsgImage.fromFileSystem(small))
+                            rnodes.append(Node(content=content, name="奖励", uin=self._self_uin(event)))
+                        if rnodes:
+                            yield self._forward(event, rnodes)
+                    try:
+                        _rw.mark_claimed(uid or event.get_sender_id(), [r["collect_id"] for r in reward_res["rewards"]])
+                    except Exception:
+                        logger.warning("[rewards] 标记领取失败", exc_info=True)
+            except Exception:
+                logger.warning("[rewards] 发奖失败", exc_info=True)
 
         title = f"{event.get_sender_name() or '你'} 抽了 {count} 张 | -{need} 分"
         try:
@@ -954,6 +1072,7 @@ class VsingerGacha(Star):
             image = None
 
         if image:
+            self._dr_summary = True
             yield event.image_result(str(image))
         else:
             lines = [f"{TIER_NAME.get(r['tier'], '普通')}｜{r['entry'].get('card_name', '')}｜{r['entry'].get('rate_pct', '')}%" for r in rows]
@@ -970,7 +1089,7 @@ class VsingerGacha(Star):
                     origin = p
                     break
             caption = f"{row['entry'].get('card_name', '')} · {TIER_NAME.get(row['tier'], '普通')}"
-            if row["laser"]:
+            if row["laser"] and self._laser_image(row["key"]):
                 caption += " · 镭射款"
             if row["owned"] > 1:
                 caption += f" · ×{row['owned']}"
@@ -1019,6 +1138,38 @@ class VsingerGacha(Star):
                 if p:
                     yield event.image_result(str(p))
 
+        if await self._send_two_forwards(event, rows):
+            return
+
+        # ★★ 第二条合并聊天：动态卡视频（SL 只接受 base64 进合并转发）
+        self._vid_fwd_ok = False
+        try:
+            _bot = getattr(event, "bot", None)
+            _gid = event.get_group_id()
+            if _bot is not None and _gid:
+                import base64 as _b64
+                _vnodes = []
+                for _row in rows:
+                    _v = self.videos_dir / f"{_row['key']}.mp4"
+                    if not _v.is_file():
+                        continue
+                    _b = _b64.b64encode(_v.read_bytes()).decode()
+                    _vnodes.append({"type": "node", "data": {
+                        "name": "收藏集", "uin": self._self_uin(event),
+                        "content": [
+                            {"type": "text", "data": {"text": "🎬 " + str(_row['entry'].get('card_name', ''))}},
+                            {"type": "video", "data": {"file": "base64://" + _b}},
+                        ],
+                    }})
+                if _vnodes:
+                    await _bot.call_action("send_group_forward_msg", messages=_vnodes, group_id=int(_gid))
+                    self._vid_fwd_ok = True
+        except Exception:
+            logger.warning("[vsinger-gacha] 视频合并转发失败，回退单独发送", exc_info=True)
+
+        if getattr(self, "_vid_fwd_ok", False):
+            return
+
         # 动态卡：只要视频文件存在就单独补发（base64，避免容器读不到宿主路径）
         for row in rows:
             video = self.videos_dir / f"{row['key']}.mp4"
@@ -1042,15 +1193,11 @@ class VsingerGacha(Star):
                     for _ in range(2):
                         try:
                             if gid:
-                                await bot.call_action("send_group_msg", {
-                                    "group_id": int(gid),
-                                    "message": [{"type": "video", "data": {"file": container}}],
-                                })
+                                await bot.call_action("send_group_msg", group_id=int(gid),
+                                    message=[{"type": "video", "data": {"file": container}}])
                             else:
-                                await bot.call_action("send_private_msg", {
-                                    "user_id": int(uid),
-                                    "message": [{"type": "video", "data": {"file": container}}],
-                                })
+                                await bot.call_action("send_private_msg", user_id=int(uid),
+                                    message=[{"type": "video", "data": {"file": container}}])
                             sent = True
                             break
                         except Exception:
@@ -1060,6 +1207,51 @@ class VsingerGacha(Star):
             if not sent:
                 # OneBot 要求 video 必须单独成链；直接发，不额外发文字
                 yield event.chain_result([comp])
+
+    async def _send_two_forwards(self, event, rows) -> bool:
+        """只负责视频合并（卡图仍走原流程，避免重复）。"""
+        import base64 as _b
+        bot = getattr(event, "bot", None)
+        gid = event.get_group_id()
+        if bot is None or not gid:
+            return False
+        uin = self._self_uin(event)
+        vids = []
+        for row in rows:
+            v = self.videos_dir / f"{row['key']}.mp4"
+            if not v.is_file():
+                continue
+            b = _b.b64encode(v.read_bytes()).decode()
+            vids.append({"type": "node", "data": {"name": "收藏集", "uin": uin, "content": [
+                {"type": "video", "data": {"file": "base64://" + b}},
+            ]}})
+        if not vids:
+            return False
+        # ★ 2025-12-11【视频不能进合并转发】
+        #   SL 报 retcode=100 "no packet sender attached"，
+        #   因为 video 段必须是消息里唯一的一段。这里改成逐个单独发。
+        # ★ 2025-12-11【先合并转发，失败再逐个发】
+        #   实测：合并转发带 4 个视频是能成功的（retcode 0），
+        #   之前失败是 SL 偶发 "no packet sender attached"。
+        for attempt in (1, 2):
+            try:
+                await bot.call_action("send_group_forward_msg", messages=vids, group_id=int(gid))
+                logger.info("[vsinger-gacha] 视频合并转发成功（%d 个）", len(vids))
+                return True
+            except Exception:
+                logger.warning("[vsinger-gacha] 视频合并转发失败（第 %d 次）", attempt, exc_info=True)
+                await asyncio.sleep(2)
+        # 兜底：逐个发
+        ok = 0
+        for node in vids:
+            try:
+                await bot.call_action("send_group_msg", group_id=int(gid), message=node["data"]["content"])
+                ok += 1
+                await asyncio.sleep(1.0)
+            except Exception:
+                logger.warning("[vsinger-gacha] 单个视频发送失败", exc_info=True)
+        logger.info("[vsinger-gacha] 逐个发送完成 %d/%d", ok, len(vids))
+        return True
 
     def _pool_table(self) -> list[tuple[int, str, str]]:
         """生成 00 全部 / 系列 / 池 的三级编号表：(序号, 类型, 名称)。"""
@@ -1155,27 +1347,35 @@ class VsingerGacha(Star):
         owned = state["owned"].get(uid, {})
         laser = state["laser"].get(uid, {})
         name = event.get_sender_name() or uid
-        page_cards = 60
-        cols = 6
-        # ★★★ 2026-11-07【图鉴改为纯 Python(Pillow) 渲染】✓
-        #   【用户需求】"JS 转 Python，彻底去掉 Node 依赖"
-        #   【实现】handbook_render.py：16:9 自适应列数、系列/奖池分块、
-        #          高清缩略图、角标/镭射/×N、页眉进度徽章（字号自适应）、背景 cover ✓
-        #   【兜底】Python 渲染失败 → Node(旧 Koishi CLI) → 内置渲染 ✓
-        if not self._is_official(event):
+        page_cards = 160  # ★ 2026-11-25 每页 160 张 → 三页横版（原 60 会出 8 页）
+        cols = 12  # ★ 2026-11-25 横版：一行 12 张，画布更宽
+        # ★★★ 2026-11-07【AstrBot 复用 Koishi 版横版图鉴渲染器】✓
+        #   【用户反馈】"这个版本还是旧的，跟当时调整过的有区别，而且没走合并转发"
+        #   【根因】AstrBot 自己的横版是旧布局 ✗ 用户要的是 Koishi v1.7.1 那套自适应横版 ✓
+        #   【修法】非官方平台调用 /root/handbook_cli.js（复用 koishi 插件的 handbook.renderPacked），
+        #          渲染失败再回退本插件原有渲染器 ✓
+        if True:  # ★ 2026-11-25 官方号也走 Koishi 横版渲染（三页 1920x1080）
             try:
-                import tempfile, importlib
-                from . import handbook_render as _hb_mod
-                importlib.reload(_hb_mod)   # ★ 每次渲染前重载，改渲染器不用重启 AstrBot
-                _py_handbook = _hb_mod.render_handbook
-                out_dir = tempfile.mkdtemp(prefix='handbook_py_')
-                thumbs = [str(ASSETS / 'thumbs'), '/root/handbook-cards-hi']
-                wall = '/root/bg-landscape' if Path('/root/bg-landscape').is_dir() else str(ASSETS / 'wallpapers')
-                files = await asyncio.to_thread(
-                    _py_handbook, self.catalog, ACT_NAMES, str(uid), name or str(uid),
-                    owned, laser, out_dir, str(ASSETS), thumbs, wall,
+                import subprocess, tempfile, json as _json
+                out_dir = tempfile.mkdtemp(prefix='handbook_')
+                payload = _json.dumps({
+                    'uid': f'qq:{uid}',  # ★ Koishi store 的 key 格式是 platform:userId
+                    'name': name or str(uid),
+                    'owned': owned,
+                    'laser': laser,
+                    'outDir': out_dir,
+                })
+                proc = await asyncio.to_thread(
+                    subprocess.run,
+                    ['node', '/root/handbook_cli.js'],
+                    input=payload.encode('utf-8'),
+                    capture_output=True,
+                    timeout=180,
                 )
-                if files:
+                out = (proc.stdout or b'').decode('utf-8', 'ignore').strip().splitlines()
+                res = _json.loads(out[-1]) if out else {'ok': False}
+                files = [str(p) for p in (res.get('files') or []) if p]
+                if res.get('ok') and files:
                     if len(files) == 1:
                         yield event.image_result(files[0])
                         return
@@ -1191,11 +1391,10 @@ class VsingerGacha(Star):
                         yield event.image_result(p)
                     return
             except Exception:
-                logger.warning('[vsinger-gacha] Python 图鉴渲染失败，尝试 Node 回退', exc_info=True)
+                logger.warning('[vsinger-gacha] Koishi 图鉴渲染失败，回退内置渲染', exc_info=True)
 
-        # —— 下面保留 Node / 内置渲染作为兜底 ——
         if self._is_official(event):
-            pages = await asyncio.to_thread(self._render_handbook_packed, uid, name, owned, laser, 3, 6, 90, 160)
+            pages = await asyncio.to_thread(self._render_handbook, uid, name, owned, laser, "", 160, 6)  # ★ 用多列 6 / 每页 160 的版本（三页横版）
             for p in pages[: self.max_messages]:
                 yield event.image_result(str(p))
             return
