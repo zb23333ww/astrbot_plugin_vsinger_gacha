@@ -1039,8 +1039,8 @@ class VsingerGacha(Star):
                               if x.lower().endswith((".gif", ".png"))]
                     if fs:
                         # 每个节点最多 4 张，避免合并转发过大丢图
-                        for i in range(0, len(fs), 4):
-                            items.append((cap if i == 0 else "　", fs[i:i + 4]))
+                        for i in range(0, len(fs), 3):
+                            items.append((cap if i == 0 else "　", fs[i:i + 3]))
                     else:
                         fp = r.get("path")
                         items.append((cap, [fp] if fp else []))
@@ -1101,6 +1101,19 @@ class VsingerGacha(Star):
             if origin:
                 content.append(MsgImage.fromFileSystem(str(origin)))
             nodes.append(Node(content=content, name=name, uin=uin))
+        try:
+            _imgs = [getattr(n, 'content', []) for n in nodes]
+            _bytes = 0
+            _cnt = 0
+            for c in _imgs:
+                for part in c:
+                    fp = getattr(part, 'path', None) or getattr(part, 'file', None)
+                    if isinstance(fp, str) and os.path.isfile(fp):
+                        _bytes += os.path.getsize(fp); _cnt += 1
+            logger.info(f"[vsinger-gacha] 卡图合并转发：{len(nodes)} 个节点 / {_cnt} 张图 / {_bytes/1048576:.1f}MB")
+        except Exception:
+            pass
+
         if self._is_official(event):
             # 官方被动回复有 5 条上限：结果图已经包含全部信息，原图不再逐张发
             videos_left = self.max_messages - 1
@@ -1115,14 +1128,49 @@ class VsingerGacha(Star):
             return
 
         if nodes and self.forward:
+            # ★ 2026-12-13【卡图转发改成直连 OneBot + 打 retcode】
+            #   走 AstrBot 的 chain_result 时，失败是静默的（日志只有 Prepare to send），
+            #   排查不到原因。这里和视频那条一样直接 call_action，并把 retcode 写进日志。
+            _sent = False
             try:
-                yield self._forward(event, nodes)
+                _bot = getattr(event, "bot", None)
+                _gid = event.get_group_id()
+                if _bot is not None and _gid:
+                    import base64 as _b64
+                    _raw = []
+                    for row in rows:
+                        _p = None
+                        for _suf in (".jpg", ".png", ".webp"):
+                            _cand = self.cards_dir / f"{row['key']}{_suf}"
+                            if _cand.is_file():
+                                _p = _cand
+                                break
+                        _cap = f"{row['entry'].get('card_name', '')} · {TIER_NAME.get(row['tier'], '普通')}"
+                        _content = [{"type": "text", "data": {"text": _cap}}]
+                        if _p:
+                            _content.append({"type": "image", "data": {
+                                "file": "base64://" + _b64.b64encode(_p.read_bytes()).decode()}})
+                        _raw.append({"type": "node", "data": {
+                            "name": "收藏集", "uin": self._self_uin(event), "content": _content}})
+                    _r = await _bot.call_action("send_group_forward_msg", messages=_raw, group_id=int(_gid))
+                    _rc = (_r or {}).get("retcode")
+                    logger.info(f"[vsinger-gacha] 卡图转发直发：{len(_raw)} 节点 / retcode={_rc} / "
+                                f"有图 {sum(1 for x in _raw if len(x['data']['content']) > 1)} 张")
+                    # ★ call_action 失败会抛异常，能走到这里就是发出去了；
+                    #   之前按 retcode==0 判断，包装层没有 retcode 就会误判成失败 → 又走组件链发第二遍
+                    _sent = True
             except Exception:
-                logger.warning("[vsinger-gacha] 合并转发失败，改逐张发送", exc_info=True)
-                for row in rows:
-                    p = self._thumb(row["key"])
-                    if p:
-                        yield event.image_result(str(p))
+                logger.warning("[vsinger-gacha] 卡图转发直发失败", exc_info=True)
+            if not _sent:
+                logger.warning("[vsinger-gacha] 卡图转发改走组件链")
+                try:
+                    yield self._forward(event, nodes)
+                except Exception:
+                    logger.warning("[vsinger-gacha] 合并转发失败，改逐张发送", exc_info=True)
+                    for row in rows:
+                        p = self._thumb(row["key"])
+                        if p:
+                            yield event.image_result(str(p))
         else:
             # 不支持合并转发的平台（如 QQ 官方机器人）：逐张发
             for row in rows:
