@@ -100,9 +100,3 @@ python tools/prepare_cards.py --dest <AstrBot>/data/plugin_data/astrbot_plugin_v
 ## 添加新卡池
 
 见 [`docs/ADD-POOL.md`](docs/ADD-POOL.md)：从 act_id 到卡片、缩略图、奖励素材的完整流程。
-
-## 版权与免责
-
-个人非商业项目，与哔哩哔哩、上海禾念（Vsinger 官方）无隶属关系。
-素材版权归哔哩哔哩及原画作者所有，仅用于本地展示与收藏，不用于销售或商业分发。
-完整条款见 [DISCLAIMER.md](./DISCLAIMER.md)。
